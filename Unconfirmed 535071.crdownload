@@ -1,0 +1,188 @@
+import io
+import smtplib
+import time
+from datetime import datetime
+from email.message import EmailMessage
+from zoneinfo import ZoneInfo
+
+import streamlit as st
+from PIL import Image, ImageOps
+
+# ============================ PENGATURAN ============================
+KOST_NAME = "Kost Big Country"
+MAKS_PER_JAM = 40        # batas laporan per jam (anti-spam)
+JEDA_DETIK = 30          # jeda antar laporan dari satu pengunjung
+
+# **teks** = cetak tebal. Sesuai file "Peraturan Big Country Kost".
+RULES = [
+    {"t": "Kenyamanan & Ketertiban", "items": [
+        "Jaga ketenangan, terutama setelah pukul **22.00 WITA** (musik, TV, telepon, obrolan).",
+        "Saling menghormati. Dilarang bertengkar atau membuat keributan.",
+        "**Dilarang mabuk** di lingkungan kost.",
+        "Dilarang merokok di dalam kamar. Hewan peliharaan harus seizin pemilik."]},
+    {"t": "Keamanan", "items": [
+        "Kunci kembali pintu gerbang dan pintu utama setelah digunakan.",
+        "Dilarang meminjamkan kunci / kode akses. Kehilangan kunci segera lapor.",
+        "Dilarang membawa narkoba, senjata tajam, atau berjudi.",
+        "Barang berharga tanggung jawab masing-masing. Kunci kamar saat pergi."]},
+    {"t": "Peraturan Tamu",
+     "stats": [("Maks. 1 minggu", "lama tamu boleh menginap"), ("Rp 20.000 / hari", "denda jika lebih dari 1 minggu")],
+     "items": [
+        "**Tamu cowok dilarang keras masuk ke dalam kamar**, kecuali ada keperluan khusus dan **seizin pemilik atau pengurus kost**.",
+        "Lewat pukul 21.00 WITA, tamu diharapkan tidak berisik.",
+        "Penghuni bertanggung jawab atas tamunya."]},
+    {"t": "Kebersihan & Fasilitas", "items": [
+        "Jaga kebersihan kamar, kamar mandi, dan area bersama.",
+        "Buang sampah pada tempatnya. Hemat listrik dan air.",
+        "**Dilarang membuang benda apa pun ke kloset atau wastafel** (sisa makanan, pembalut, dll.) karena dapat menyebabkan tersumbat.",
+        "Kerusakan fasilitas karena kelalaian wajib diganti penghuni."]},
+]
+KATEGORI_ADUAN = ["Kebisingan / mengganggu ketenangan", "Tamu di luar ketentuan", "Kebersihan",
+                  "Merokok / minuman keras", "Parkir", "Perilaku tidak sopan", "Lainnya"]
+KATEGORI_RUSAK = ["Kamar tidur", "Kamar mandi", "Listrik / lampu", "Air", "Kipas / AC",
+                  "Pintu / jendela / kunci", "Dapur / area bersama", "Halaman / parkir", "Lainnya"]
+# ====================================================================
+
+st.set_page_config(page_title=f"Warga {KOST_NAME}", page_icon="🏠", layout="centered")
+st.markdown("""<style>
+.block-container{padding-top:1.5rem;max-width:720px}
+h1{color:#1f3a5f}
+</style>""", unsafe_allow_html=True)
+
+
+@st.cache_resource
+def _counter():
+    return []  # daftar waktu laporan masuk (dibagi semua pengunjung)
+
+
+def under_limit():
+    now = time.time()
+    c = _counter()
+    c[:] = [t for t in c if now - t < 3600]
+    return len(c) < MAKS_PER_JAM
+
+
+def clean_image(upload):
+    """Kecilkan dan simpan ulang sebagai JPEG baru: data EXIF (lokasi, kamera) otomatis hilang."""
+    im = Image.open(upload)
+    im = ImageOps.exif_transpose(im).convert("RGB")
+    im.thumbnail((1280, 1280))
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=72)  # tanpa exif=
+    return buf.getvalue()
+
+
+def send_email(subject, body, photos):
+    cfg = st.secrets["smtp"]
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = cfg["user"]
+    msg["To"] = cfg["to"]
+    msg.set_content(body)
+    for i, p in enumerate(photos, 1):
+        msg.add_attachment(p, maintype="image", subtype="jpeg", filename=f"foto-{i}.jpg")
+    with smtplib.SMTP_SSL(cfg.get("host", "smtp.gmail.com"), int(cfg.get("port", 465)), timeout=30) as s:
+        s.login(cfg["user"], cfg["password"])
+        s.send_message(msg)
+
+
+def submit(jenis, fields, files):
+    if "smtp" not in st.secrets:
+        st.error("Aplikasi belum disambungkan ke email pemilik kost. Hubungi pemilik kost.")
+        return False
+    if time.time() - st.session_state.get("last", 0) < JEDA_DETIK:
+        st.warning("Mohon tunggu sebentar sebelum mengirim laporan lagi.")
+        return False
+    if not under_limit():
+        st.error("Terlalu banyak laporan saat ini. Coba lagi nanti.")
+        return False
+    if len(files) > 3:
+        st.error("Maksimal 3 foto.")
+        return False
+    try:
+        photos = [clean_image(f) for f in files]
+    except Exception:
+        st.error("Salah satu file bukan gambar yang valid.")
+        return False
+    waktu = datetime.now(ZoneInfo("Asia/Makassar")).strftime("%d-%m-%Y %H:%M WITA")
+    body = f"{jenis} - {KOST_NAME}\nWaktu masuk: {waktu}\n\n"
+    body += "\n".join(f"{k}: {v}" for k, v in fields if v)
+    body += f"\n\nJumlah foto: {len(photos)}"
+    if jenis == "Aduan anonim":
+        body += "\n\nPengirim tidak tercatat (anonim)."
+    kamar = dict(fields).get("Nomor kamar", "")
+    subject = f"[Kost] {jenis}" + (f" - Kamar {kamar}" if kamar else "")
+    try:
+        send_email(subject, body, photos)
+    except Exception:
+        st.error("Gagal mengirim. Coba lagi beberapa saat lagi.")
+        return False
+    st.session_state["last"] = time.time()
+    _counter().append(time.time())
+    return True
+
+
+# ------------------------------------------------------------------ UI
+st.title(KOST_NAME)
+st.caption("Peraturan kost, aduan anonim, dan laporan kerusakan")
+tab1, tab2, tab3 = st.tabs(["Peraturan", "Aduan Anonim", "Lapor Kerusakan"])
+
+with tab1:
+    st.subheader("Peraturan Kost Putri")
+    st.caption("Nyaman • Aman • Tertib • Saling Menghargai")
+    st.info("**Tidak ada jam malam untuk penghuni** - kami percaya pada tanggung jawab masing-masing.")
+    for i, r in enumerate(RULES, 1):
+        with st.container(border=True):
+            st.markdown(f"#### {i}. {r['t']}")
+            if r.get("stats"):
+                cols = st.columns(len(r["stats"]))
+                for c, (big, small) in zip(cols, r["stats"]):
+                    c.metric(small, big)
+            for it in r["items"]:
+                st.markdown(f"- {it}")
+    with st.container(border=True):
+        st.markdown("#### ! Denda")
+        st.markdown("Pelanggaran terhadap **seluruh peraturan** di atas dikenakan denda sebesar:")
+        st.markdown("**KERUSAKAN YANG DITIMBULKAN**")
+    st.caption("Terima kasih telah ikut menjaga kenyamanan bersama. - Pemilik Kost")
+
+with tab2:
+    st.subheader("Aduan Anonim")
+    st.caption("Laporkan penghuni lain yang melanggar aturan atau mengganggu.")
+    st.success("**Identitas Anda tidak dicatat.** Aplikasi tidak meminta nama, kamar, atau nomor HP pengirim. "
+               "Foto dibersihkan dari data lokasi dan kamera sebelum dikirim. "
+               "Hindari menulis hal yang bisa membuka identitas Anda.")
+    with st.form("aduan", clear_on_submit=True):
+        kat = st.selectbox("Jenis pelanggaran", KATEGORI_ADUAN)
+        terlapor = st.text_input("Kamar / area yang dilaporkan (jika tahu)", max_chars=80, placeholder="mis. kamar 7, dapur, teras")
+        waktu = st.text_input("Kapan kejadian (jika tahu)", max_chars=80, placeholder="mis. semalam sekitar pukul 23.00")
+        desk = st.text_area("Ceritakan kejadiannya", max_chars=2000, height=140)
+        fotos = st.file_uploader("Foto bukti (maks. 3, opsional)", type=["jpg", "jpeg", "png", "webp"],
+                                 accept_multiple_files=True, key="f_aduan")
+        ok = st.form_submit_button("Kirim aduan anonim", type="primary", use_container_width=True)
+    if ok:
+        if not desk.strip():
+            st.error("Deskripsi wajib diisi.")
+        elif submit("Aduan anonim", [("Jenis pelanggaran", kat), ("Kamar/area dilaporkan", terlapor.strip()),
+                                    ("Waktu kejadian", waktu.strip()), ("Cerita", desk.strip())], fotos or []):
+            st.success("Aduan terkirim secara anonim. Terima kasih.")
+
+with tab3:
+    st.subheader("Lapor Kerusakan / Masalah")
+    st.caption("Laporkan kerusakan atau masalah di kamar maupun lingkungan kost.")
+    with st.form("rusak", clear_on_submit=True):
+        kamar = st.text_input("Nomor kamar", max_chars=40, placeholder="mis. 4 (atau tulis: area umum)")
+        kat2 = st.selectbox("Bagian yang bermasalah", KATEGORI_RUSAK)
+        urg = st.selectbox("Tingkat urgensi", ["Biasa", "Mendesak"])
+        desk2 = st.text_area("Jelaskan masalahnya", max_chars=2000, height=140, placeholder="Apa yang rusak dan sejak kapan?")
+        fotos2 = st.file_uploader("Foto (maks. 3, opsional)", type=["jpg", "jpeg", "png", "webp"],
+                                  accept_multiple_files=True, key="f_rusak")
+        ok2 = st.form_submit_button("Kirim laporan", type="primary", use_container_width=True)
+    if ok2:
+        if not kamar.strip():
+            st.error("Nomor kamar wajib diisi.")
+        elif not desk2.strip():
+            st.error("Deskripsi wajib diisi.")
+        elif submit("Kerusakan", [("Nomor kamar", kamar.strip()), ("Bagian", kat2), ("Urgensi", urg),
+                                 ("Masalah", desk2.strip())], fotos2 or []):
+            st.success("Laporan terkirim ke pemilik kost. Terima kasih.")
